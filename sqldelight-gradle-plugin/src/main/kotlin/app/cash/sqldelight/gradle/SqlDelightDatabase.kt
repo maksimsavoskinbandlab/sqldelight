@@ -12,14 +12,24 @@ import java.io.File
 import javax.inject.Inject
 import kotlin.DeprecationLevel.HIDDEN
 import org.gradle.api.GradleException
+import org.gradle.api.Named
 import org.gradle.api.Project
 import org.gradle.api.artifacts.ProjectDependency
+import org.gradle.api.artifacts.component.ProjectComponentIdentifier
+import org.gradle.api.artifacts.result.ResolvedVariantResult
+import org.gradle.api.attributes.Attribute
+import org.gradle.api.attributes.AttributeCompatibilityRule
+import org.gradle.api.attributes.CompatibilityCheckDetails
+import org.gradle.api.attributes.Usage
 import org.gradle.api.file.ConfigurableFileCollection
 import org.gradle.api.file.DirectoryProperty
 import org.gradle.api.file.FileCollection
 import org.gradle.api.internal.catalog.DelegatingProjectDependency
 import org.gradle.api.provider.Property
 import org.gradle.api.provider.Provider
+import org.jetbrains.kotlin.gradle.plugin.KotlinPlatformType
+
+private const val SQLDELIGHT_DATABASE_USAGE = "sqldelight"
 
 @SqlDelightDsl
 abstract class SqlDelightDatabase @Inject constructor(
@@ -58,6 +68,67 @@ abstract class SqlDelightDatabase @Inject constructor(
     isCanBeConsumed = false
     isVisible = false
     dependencies.add(project.dependencies.create("app.cash.sqldelight:migration-env:$VERSION"))
+  }
+
+  private val dependencyScope = project.configurations.register("sqlDelightDatabase${name}") {
+    it.isCanBeConsumed = false
+    it.isCanBeResolved = false
+  }
+
+  private val dependenciesProjects =
+    project.configurations.register("sqlDelightDatabase${name}Dependencies") {
+      it.isCanBeConsumed = false
+      it.isCanBeResolved = true
+      it.isVisible = false
+      it.extendsFrom(dependencyScope.get())
+      it.attributes.attribute(
+        Usage.USAGE_ATTRIBUTE,
+        project.objects.named(Usage::class.java, SQLDELIGHT_DATABASE_USAGE),
+      )
+      it.attributes.attribute(
+        SQDelightDatabaseNameAttribute.ATTR,
+        project.objects.named(SQDelightDatabaseNameAttribute::class.java, name),
+      )
+      it.attributes.attributeProvider(
+        SQDelightPackageAttribute.ATTR,
+        packageName.map {
+          project.objects.named(SQDelightPackageAttribute::class.java, it)
+        },
+      )
+    }
+
+  private val consumedProjectDependency =
+    project.configurations.register("sqlDelightDatabase${name}Elements") {
+      it.extendsFrom(dependenciesProjects.get())
+      it.isCanBeConsumed = true
+      it.isCanBeResolved = false
+      it.isVisible = false
+      it.attributes.attribute(
+        Usage.USAGE_ATTRIBUTE,
+        project.objects.named(Usage::class.java, SQLDELIGHT_DATABASE_USAGE),
+      )
+      it.attributes.attribute(
+        SQDelightDatabaseNameAttribute.ATTR,
+        project.objects.named(SQDelightDatabaseNameAttribute::class.java, name),
+      )
+      it.attributes.attributeProvider(
+        SQDelightPackageAttribute.ATTR,
+        packageName.map {
+          project.objects.named(SQDelightPackageAttribute::class.java, it)
+        },
+      )
+    }
+
+  init {
+    project.dependencies.attributesSchema { attributesSchema ->
+      attributesSchema.attribute(SQDelightPackageAttribute.ATTR) { matchingStrategy ->
+        matchingStrategy.compatibilityRules.add(
+          SQDelightPackageAttributeCompatibilityRule::class.java,
+        )
+      }
+
+      KotlinPlatformType.setupAttributesMatchingStrategy(attributesSchema)
+    }
   }
 
   internal var addedDialect: Boolean = false
@@ -132,14 +203,9 @@ abstract class SqlDelightDatabase @Inject constructor(
 
   @Suppress("unused") // Public API used in gradle files.
   fun dependency(dependencyProject: Project) {
-    project.evaluationDependsOn(dependencyProject.path)
-
-    val dependency = dependencyProject.extensions.findByType(SqlDelightExtension::class.java)
-      ?: throw IllegalStateException("Cannot depend on a module with no sqldelight plugin.")
-    val database = dependency.databases.singleOrNull { it.name == name }
-      ?: throw IllegalStateException("No database named $name in $dependencyProject")
-    check(database.packageName.get() != packageName.get()) { "Detected a schema that already has the package name ${packageName.get()} in project $dependencyProject" }
-    dependencies.add(database)
+    dependencyScope.configure {
+      it.dependencies.add(project.dependencies.create(dependencyProject))
+    }
   }
 
   fun srcDirs(vararg srcPaths: Any) {
@@ -150,12 +216,9 @@ abstract class SqlDelightDatabase @Inject constructor(
     return sourceCollector.databaseProperties()
   }
 
-  internal fun sourceKeys(): Provider<Set<Source.Key>> {
-    return project.provider { sourceCollector.sourceKeys() }
-  }
-
   internal fun registerTasks() {
     configureOnSources { source ->
+      registerSourceAsVariant(source)
       val allFiles = sourceCollector.sourceFolders(source)
       val sourceFiles = project.files(allFiles.map { folders -> folders.map { it.folder } })
 
@@ -272,19 +335,27 @@ abstract class SqlDelightDatabase @Inject constructor(
     }
   }
 
+  private fun registerSourceAsVariant(source: Source) {
+    consumedProjectDependency.get().outgoing { configurationPublications ->
+      configurationPublications.variants.create(
+        source.name,
+      ) { variant ->
+        source.sourceDirectories.get().forEach {
+          variant.artifact(it)
+        }
+        variant.attributes.attribute(KotlinPlatformType.attribute, source.type)
+      }
+    }
+  }
+
   private val Source.outputDir get() = File(generatedSourcesDirectory, name)
 
   // Collects compilation units as sourceFolders are defined so that they can be lazily provided to downstream consumers
   private inner class SqlDelightSourceCollector {
     private val compilationUnits = mutableMapOf<Source.Key, Provider<SqlDelightCompilationUnitImpl>>()
 
-    fun sourceKeys(): Set<Source.Key> = compilationUnits.keys
-
     fun databaseProperties(): Provider<SqlDelightDatabasePropertiesImpl> {
       require(packageName.isPresent) { "property packageName for $name database must be provided" }
-
-      check(!recursionGuard) { "Found a circular dependency in $project with database $name" }
-      recursionGuard = true
 
       if (!addedDialect) {
         throw GradleException(
@@ -307,7 +378,12 @@ abstract class SqlDelightDatabase @Inject constructor(
             compilationUnits = compilationUnits().get(),
             rootDirectory = project.projectDir,
             className = name,
-            dependencies = dependencies.map { SqlDelightDatabaseNameImpl(it.packageName.get(), it.name) },
+            dependencies = dependenciesProjects.get().incoming.artifacts.artifacts.map {
+              SqlDelightDatabaseNameImpl(
+                it.variant.latest().attributes.getAttribute(SQDelightPackageAttribute.ATTR)!!.name,
+                it.variant.latest().attributes.getAttribute(SQDelightDatabaseNameAttribute.ATTR)!!.name,
+              )
+            },
             deriveSchemaFromMigrations = deriveSchemaFromMigrations.get(),
             treatNullAsUnknownForEquality = treatNullAsUnknownForEquality.get(),
             generateAsync = generateAsync.get(),
@@ -351,22 +427,81 @@ abstract class SqlDelightDatabase @Inject constructor(
       }
 
       val dependencySet = project.provider {
-        dependencies.flatMap { dependency ->
-          val dependencySourceKey = source.closestMatch(dependency.sourceKeys().get())
-            ?: return@flatMap emptyList<SqlDelightSourceFolderImpl>()
-          val compilationUnit = dependency.getProperties().get().compilationUnits
-            .single { it.name == dependencySourceKey.name }
+        val resolvedArtifactResults = dependenciesProjects.get()
+          .incoming
+          .artifacts
 
-          return@flatMap compilationUnit.sourceFolders.map {
+        resolvedArtifactResults.fold(mutableMapOf(packageName.get() to mutableSetOf(project.path))) { acc, resolvedArtifactResult ->
+          val latestVariant = resolvedArtifactResult.variant.latest()
+          val packageName =
+            latestVariant.attributes.getAttribute(SQDelightPackageAttribute.ATTR)!!.name
+          val components = acc.getOrPut(packageName) { mutableSetOf() }
+          val component = latestVariant.owner as ProjectComponentIdentifier
+          components.add(component.projectPath)
+          acc[packageName] = components
+          acc
+        }
+          .filter { entry ->
+            entry.value.size > 1
+          }
+          .map { entry ->
+            val projectsPaths = entry.value.joinToString(
+              prefix = "[",
+              postfix = "]",
+            ) { projectPath ->
+              "'$projectPath'"
+            }
+            "The package '${entry.key}' is defined in multiple projects $projectsPaths, which are used in the project '${project.path}'."
+          }
+          .joinToString(
+            separator = "\n",
+          )
+          .takeIf { it.isNotEmpty() }
+          ?.let { throw IllegalStateException(it) }
+
+        resolvedArtifactResults
+          .map {
             SqlDelightSourceFolderImpl(
-              folder = File(project.projectDir, project.relativePath(it.folder.absolutePath)),
+              folder = File(project.projectDir, project.relativePath(it.file)),
               dependency = true,
             )
           }
-        }
       }
-
-      return sourceFolders.zip(dependencySet) { folders, dependencies -> folders + dependencies }
+      return sourceFolders.zip(dependencySet) { files, dependencies -> files + dependencies }
     }
+
+    private fun ResolvedVariantResult.latest(): ResolvedVariantResult {
+      var variant: ResolvedVariantResult = this
+      while (variant.externalVariant.isPresent) {
+        variant = variant.externalVariant.get()
+      }
+      return variant
+    }
+  }
+}
+
+interface SQDelightPackageAttribute : Named {
+
+  companion object {
+    val ATTR =
+      Attribute.of("app.cash.sqldelight.gradle.package", SQDelightPackageAttribute::class.java)
+  }
+}
+
+interface SQDelightDatabaseNameAttribute : Named {
+
+  companion object {
+    val ATTR = Attribute.of(
+      "app.cash.sqldelight.gradle.database.name",
+      SQDelightDatabaseNameAttribute::class.java,
+    )
+  }
+}
+
+class SQDelightPackageAttributeCompatibilityRule :
+  AttributeCompatibilityRule<SQDelightPackageAttribute> {
+  // Implement the execute method which will check compatibility
+  override fun execute(details: CompatibilityCheckDetails<SQDelightPackageAttribute>) {
+    details.compatible()
   }
 }
