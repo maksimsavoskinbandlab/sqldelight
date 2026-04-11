@@ -14,7 +14,7 @@ class SourcesTest {
 
     GradleRunner.create()
       .withCommonConfiguration(fixtureRoot)
-      .withArguments("clean", "generateMainDatabaseSchema", "--stacktrace")
+      .withArguments("clean", "generateMainDatabaseSchema", "--stacktrace", )
       .build()
 
     // verify
